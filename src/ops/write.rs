@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use super::basic::{NewDir, create_tree};
-use super::{RenameFn, create_dir, os_rename, remove_entry, staging_path};
+use super::{RenameFn, create_dir, held, os_rename, staging_path};
 use crate::error::{Error, Result};
 
 /// Replaces the contents of a file atomically, creating it (and missing
@@ -32,6 +32,15 @@ use crate::error::{Error, Result};
 /// - **Durability.** On Unix the parent directory is also flushed, so the
 ///   rename itself survives a power loss. Windows journals the rename as
 ///   part of the filesystem metadata.
+/// - **Files another program holds (Windows).** A virus scanner, an
+///   indexer, or a reader that does not share the file for deletion can
+///   hold the old or the new file for a moment, and the rename then
+///   fails. It is tried again for about 0.7 seconds, and removing the
+///   temporary file after a failure for about 0.3 seconds, so the call
+///   can block the thread for about a second longer. A read-only target
+///   and a file the access control list does not let this process replace
+///   fail at once. Windows reports other refusals with the same error as
+///   a held file, so those are only returned after the tries.
 ///
 /// Unlike the rest of this module, this function exists to overwrite:
 /// replacing a file's contents is its purpose.
@@ -41,8 +50,12 @@ use crate::error::{Error, Result};
 /// - [`Error::Refused`] if `path` is a directory, a broken symbolic link,
 ///   or has no file name.
 /// - [`Error::Io`] if writing, flushing, or renaming fails (including a
-///   read-only target on Windows). The temporary file is removed and the
-///   original file is left untouched.
+///   read-only target on Windows). The original file is left untouched
+///   and the temporary file is removed. If it cannot be removed, because
+///   another program keeps holding it, the message names it and says
+///   whether it could at least be emptied; the operating system's error
+///   is then the [`source`](std::error::Error::source) of the
+///   [`io::Error`] in `source`.
 ///
 /// # Examples
 ///
@@ -79,7 +92,10 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
 ///
 /// # Errors
 ///
-/// As for [`write_atomic`].
+/// As for [`write_atomic`]. A temporary file that stays behind on Windows
+/// keeps its private access control list. Emptying it needs a holder that
+/// shares it for writing, so when the message says that it may hold the new
+/// contents, delete the file it names.
 ///
 /// # Examples
 ///
@@ -132,16 +148,12 @@ pub(super) fn write_atomic_with(
         }
     }
     let staging = staging_path(target);
-    let written = write_staged(&staging, contents, existing.as_ref(), private)
-        .and_then(|()| rename(&staging, target).map_err(|e| Error::io("replace", target, e)));
-    if let Err(err) = written {
-        // Best-effort cleanup: the write error is what the caller needs,
-        // and a leftover is a hidden, uniquely named file, never `path`.
-        if let Ok(m) = fs::symlink_metadata(&staging) {
-            let _cleanup = remove_entry(&staging, &m);
-        }
-        return Err(err);
-    }
+    write_staged(&staging, contents, existing.as_ref(), private)
+        .and_then(|()| {
+            held::finish(&staging, target, || rename(&staging, target))
+                .map_err(|e| Error::io("replace", target, e))
+        })
+        .map_err(|err| held::abandon(&staging, err))?;
     sync_parent(target)
 }
 

@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use super::{
-    MAX_WALK_DEPTH, RenameFn, absolute, create_dir, exists, guard_destructive, is_within,
+    MAX_WALK_DEPTH, RenameFn, absolute, create_dir, exists, guard_destructive, held, is_within,
     not_found_or_io, os_rename, remove_entry, resolve_lenient, special_file, staging_path,
     too_deep,
 };
@@ -17,6 +17,12 @@ use crate::error::{Error, Result};
 /// directory is copied into a temporary sibling first and renamed into
 /// place when complete, so `to` either appears whole or not at all.
 ///
+/// On Windows that rename fails while another program, such as a virus
+/// scanner, holds one of the new files. It is tried again for about 0.7
+/// seconds, and removing the partial copy after a failure for about 0.3
+/// seconds, so a failing call can block the thread for about a second
+/// longer.
+///
 /// # Errors
 ///
 /// - [`Error::NotFound`] if `from` does not exist.
@@ -25,7 +31,9 @@ use crate::error::{Error, Result};
 ///   a symbolic link or a special file (socket, FIFO, device), or if the
 ///   tree is deeper than [`MAX_WALK_DEPTH`].
 /// - [`Error::Io`] if reading or writing fails. The partial copy is
-///   deleted before the error is returned.
+///   deleted before the error is returned. If it cannot be deleted, any
+///   failure is returned as this variant and the message names what
+///   stayed behind.
 ///
 /// # Examples
 ///
@@ -49,7 +57,9 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
 ///
 /// Uses a single atomic rename when `from` and `to` are on the same
 /// volume. Across volumes it falls back to [`copy`] followed by
-/// [`remove`](crate::remove) of the source.
+/// [`remove`](crate::remove) of the source. On Windows a source that
+/// another program holds fails at once: nothing has been changed then, so
+/// the caller can simply try again.
 ///
 /// # Errors
 ///
@@ -155,26 +165,32 @@ pub(super) fn copy_staged(
     } else {
         Err(special_file(from))
     };
-    let bytes = match result {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            // Cleanup is best-effort: the copy error is the one the caller
-            // needs, and a failed cleanup leaves only a hidden, uniquely
-            // named staging entry, never a partial `to`.
-            if let Ok(m) = fs::symlink_metadata(&staging) {
-                let _cleanup = remove_entry(&staging, &m);
-            }
-            return Err(err);
-        }
-    };
-    if let Err(e) = rename(&staging, to) {
-        if let Ok(m) = fs::symlink_metadata(&staging) {
-            // Same rationale as above.
-            let _cleanup = remove_entry(&staging, &m);
-        }
-        return Err(Error::io("finish copy", to, e));
-    }
-    Ok(bytes)
+    // `to` was free when the copy started, but may be taken while waiting
+    // for another try, and a rename would replace a file there.
+    let mut waited = false;
+    let mut taken = false;
+    result
+        .and_then(|bytes| {
+            held::finish(&staging, to, || {
+                if waited && exists(to) {
+                    taken = true;
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                waited = true;
+                rename(&staging, to)
+            })
+            .map(|()| bytes)
+            .map_err(|e| {
+                if taken {
+                    Error::AlreadyExists {
+                        path: to.to_path_buf(),
+                    }
+                } else {
+                    Error::io("finish copy", to, e)
+                }
+            })
+        })
+        .map_err(|err| held::abandon(&staging, err))
 }
 
 /// Iterative recursive copy; refuses links and special files.

@@ -45,7 +45,11 @@ pub fn remove(path: impl AsRef<Path>) -> Result<bool> {
 }
 
 pub(super) fn remove_entry(path: &Path, meta: &fs::Metadata) -> Result<()> {
-    let result = if meta.file_type().is_symlink() {
+    delete(path, meta).map_err(|e| Error::io("remove", path, e))
+}
+
+pub(super) fn delete(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() {
         remove_link(path, meta)
     } else if meta.is_dir() {
         // `remove_dir_all` does not follow symbolic links (fixed for
@@ -53,8 +57,7 @@ pub(super) fn remove_entry(path: &Path, meta: &fs::Metadata) -> Result<()> {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
-    };
-    result.map_err(|e| Error::io("remove", path, e))
+    }
 }
 
 #[cfg(windows)]
