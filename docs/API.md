@@ -18,7 +18,7 @@
 </div>
 <br>
 
-> **Status:** This reference tracks the public surface of `path-lib` **1.3.0**. Everything documented here is frozen for 1.x under the [stability contract](./STABILITY-1.0.md).
+> **Status:** This reference tracks the public surface of `path-lib` **1.3.1**. Everything documented here is frozen for 1.x under the [stability contract](./STABILITY-1.0.md).
 
 ## Table of Contents
 
@@ -368,7 +368,7 @@ Guarantees:
 - **No overwrites.** Copy, move, and file creation fail with `AlreadyExists`. [`write_atomic`](#write_atomic) is the deliberate exception: replacing a file is its purpose.
 - **No link following.** `remove` deletes a link, never its target. `find` lists links but does not descend into them. `copy` refuses trees containing links or special files.
 - **Protected paths.** `remove` and `move_to` refuse filesystem roots, top-level directories (`/usr`, `C:\Users`), the home directory and its parents, the user's standard folders, and the OS temp directory. Checks compare case-insensitively on Windows and macOS and are repeated on the symlink-resolved form.
-- **Atomic copies.** A copy is built under a hidden sibling name and renamed into place only when complete; on failure the partial copy is deleted.
+- **Atomic copies.** A copy is built under a hidden sibling name and renamed into place only when complete; on failure the partial copy is deleted. On Windows the rename and the deletion are tried again while another program holds a file, as for [`write_atomic`](#write_atomic).
 - **Bounded walks.** Trees deeper than `MAX_WALK_DEPTH` (256) are refused; walks are iterative, so depth never threatens the stack. Matching one name against a pattern takes at most `pattern length * name length` steps, both capped at 255 bytes.
 - **Unchecked by design.** `make_dir`, `make_file`, and the parent directories `write_atomic` creates take any path, so they do not check the owner or permissions of directories that already exist. Use the `App` methods, or `check_owner`, for directories that may be shared.
 
@@ -393,7 +393,8 @@ The contents are written to a hidden temporary sibling, flushed to disk with `sy
 - **Permissions.** On Unix an existing file's permission bits are copied to the new file, so a `0600` file stays `0600`. Since 1.3 the temporary file is created with mode `0600` and receives the final bits only after the contents are written, and the existing owner and group are kept when the process may set them (root, or a group the user belongs to). A new file gets the process default. On Windows the file inherits the directory's access control list.
 - **Symbolic links.** If `path` is a link, the file it points to is replaced and the link is kept.
 - **Refused.** A directory, a broken symbolic link, or a path without a file name fails with `Refused`.
-- **Failure.** On any error the temporary file is removed and the original file is untouched.
+- **Files another program holds (Windows).** A virus scanner, an indexer, or a reader that does not share the file for deletion makes the rename fail while it holds the old or the new file. Since 1.3.1 the rename is tried again for about 0.7 seconds, and removing the temporary file after a failure for about 0.3 seconds, so a call can block for about a second longer. A read-only target and a file the access control list does not let the process replace fail at once; other refusals look the same as a held file and are returned after the tries.
+- **Failure.** On any error the original file is untouched and the temporary file is removed. If it cannot be removed because another program keeps holding it, it is emptied where that program shares it for writing, and the `Io` error's message names the file and says whether it was emptied. The operating system's error is then the `source()` of the `io::Error`. If a secret may still be in it, delete the named file.
 
 It is the one operation in the crate whose purpose is to overwrite. Use it for configuration, state, and other files that must never be seen half-written.
 

@@ -11,6 +11,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.1] - 2026-12-31
+
+### Fixed
+
+- **`write_atomic` and `write_atomic_private` no longer fail on Windows
+  because another program holds the file for a moment.** A virus scanner,
+  an indexer, or a reader that does not share the file for deletion made
+  the final rename fail with "access denied" or a sharing violation. The
+  rename is now tried again for about 0.7 seconds. `copy` does the same
+  for its final rename, which fails while any file in the new tree is
+  open, and looks again before each further try that the destination is
+  still free.
+- **A temporary file is no longer left behind without a word.** When the
+  new file was the one held, removing it failed too, and
+  `.name.path-lib-<pid>-<n>.partial` stayed with the whole contents; for
+  `write_atomic_private` that is a copy of the secret. Removing it is now
+  tried again on Windows for about 0.3 seconds. If it still stays, it is
+  emptied where the holder allows writing, and the error names the file
+  and says whether it was emptied.
+- A failed `copy` of a read-only file on Windows removes its temporary
+  file. With older Rust versions the read-only attribute kept it there.
+
+### Changed
+
+- A failing `write_atomic`, `write_atomic_private`, or `copy` can take
+  about a second longer on Windows, because "access denied" is also the
+  answer for a held file. A read-only target and a file the access control
+  list does not let the process replace are told apart and still fail at
+  once. Unix has no further tries, and `remove` and the direct rename of
+  `move_to` are unchanged.
+- In the `Error::Io` for a temporary file that stayed, the operating
+  system's error is the `source()` of the `io::Error`, whose own
+  `raw_os_error()` is then `None`; its `kind()` is unchanged. A `copy`
+  that fails with another variant returns `Error::Io` in that case. All
+  other errors are the same as before.
+
+---
+
 ## [1.3.0] - 2026-11-12
 
 Security release. Directories and files the crate creates, or is asked to
@@ -251,7 +289,8 @@ Initial release.
 - Unit, integration, and property tests; criterion benchmarks; CI for
   Linux, macOS, and Windows on stable and MSRV 1.85.
 
-[Unreleased]: https://github.com/jamesgober/path-lib/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/jamesgober/path-lib/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/jamesgober/path-lib/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/jamesgober/path-lib/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/path-lib/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/jamesgober/path-lib/compare/v1.1.0...v1.1.1

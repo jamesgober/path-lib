@@ -93,7 +93,10 @@ pub enum Error {
     /// `op` names the step that failed and `path` the path it failed on;
     /// the underlying [`io::Error`] is available through
     /// [`std::error::Error::source`]. Permission and disk-space errors are
-    /// the usual causes and are not retried by this crate.
+    /// the usual causes. The one failure this crate tries again, for up to
+    /// about a second, is finishing a [`write_atomic`](crate::write_atomic)
+    /// or [`copy`](crate::copy) on Windows while another program holds the
+    /// file.
     Io {
         /// The step that failed, such as `"create directory"`.
         op: &'static str,
