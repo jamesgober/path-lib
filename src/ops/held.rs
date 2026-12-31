@@ -70,13 +70,15 @@ fn discard(staging: &Path, remove: &dyn Fn(&Path) -> io::Result<()>) -> io::Resu
 }
 
 /// Removes the staging entry; one that is already gone, or was never
-/// created, is fine.
+/// created, is fine. So is one that cannot even be looked at: the usual
+/// cause is a directory this process may not enter, where nothing was
+/// created, and the caller's own error says that better.
 fn remove_staged(staging: &Path) -> io::Result<()> {
-    let removed = fs::symlink_metadata(staging).and_then(|meta| {
-        clear_read_only(staging, &meta);
-        delete(staging, &meta)
-    });
-    match removed {
+    let Ok(meta) = fs::symlink_metadata(staging) else {
+        return Ok(());
+    };
+    clear_read_only(staging, &meta);
+    match delete(staging, &meta) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }

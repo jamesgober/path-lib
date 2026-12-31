@@ -610,6 +610,29 @@ fn test_operations_inside_untraversable_directory_report_io() {
 
 #[cfg(unix)]
 #[test]
+fn test_write_atomic_keeps_the_system_error_where_it_may_not_write() {
+    use std::os::unix::fs::PermissionsExt;
+    if running_as_root() {
+        return;
+    }
+    for mode in [0o000, 0o400, 0o500] {
+        let sb = Sandbox::new("no-entry");
+        let locked = sb.join("locked");
+        path_lib::make_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        let r = path_lib::write_atomic(locked.join("w"), "x");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        // The error is the system's own: no temporary file was made, so
+        // there is none to speak of.
+        let Err(Error::Io { source, .. }) = r else {
+            panic!("{mode:o}: {r:?}");
+        };
+        assert!(source.raw_os_error().is_some(), "{mode:o}: {source:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn test_make_file_in_read_only_directory_reports_io() {
     use std::os::unix::fs::PermissionsExt;
     if running_as_root() {
