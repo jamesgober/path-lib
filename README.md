@@ -60,7 +60,7 @@
 - **`make_dir`, `make_file`, `exists`, `list`, `remove`, `copy`, `move_to`, `find`**
 - **Never overwrites**, **never follows links**, **refuses catastrophic deletes**
 - **Atomic copies** &mdash; staged under a temporary name, renamed into place when complete
-- **`write_atomic`** &mdash; replaces a file through a flushed temporary and a rename; keeps Unix permissions and symbolic links
+- **`write_atomic`** &mdash; replaces a file through a flushed temporary and a flushed rename; keeps Unix permissions and symbolic links
 - **`write_atomic_private`** &mdash; the same for secrets: `0600` on Unix, a private access control list on Windows, from the first byte
 - **`check_owner`, `open_checked`** &mdash; refuse a file or directory with an untrusted owner, or that other accounts can change (or read), read from the handle on every OS
 - **`file_access`** (Windows) &mdash; whether other accounts can change or read an open file, from its handle, before you trust its contents
@@ -71,7 +71,7 @@
 
 ```toml
 [dependencies]
-path-lib = "1.3"
+path-lib = "1.4"
 ```
 
 <hr>

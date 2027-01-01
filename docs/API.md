@@ -18,7 +18,7 @@
 </div>
 <br>
 
-> **Status:** This reference tracks the public surface of `path-lib` **1.3.1**. Everything documented here is frozen for 1.x under the [stability contract](./STABILITY-1.0.md).
+> **Status:** This reference tracks the public surface of `path-lib` **1.4.0**. Everything documented here is frozen for 1.x under the [stability contract](./STABILITY-1.0.md).
 
 ## Table of Contents
 
@@ -388,13 +388,17 @@ assert_eq!(std::fs::read_to_string(&file).unwrap(), "port = 7001\n");
 # Ok::<(), path_lib::Error>(())
 ```
 
-The contents are written to a hidden temporary sibling, flushed to disk with `sync_all`, and renamed over `path`. A reader sees either the old file or the complete new one, never a partial write, even if the process or machine fails midway. On Unix the parent directory is flushed after the rename, so the rename itself survives a power loss. Missing parent directories are created.
+The contents are written to a hidden temporary sibling, flushed to disk with `sync_all`, and renamed over `path`. A reader sees either the old file or the complete new one, never a partial write, even if the program dies midway. The contents are flushed before the rename and the rename after it (on Windows since 1.4), so once the call has returned `Ok`, the new file is there after a power loss. Missing parent directories are created; they are not flushed one by one.
 
 - **Permissions.** On Unix an existing file's permission bits are copied to the new file, so a `0600` file stays `0600`. Since 1.3 the temporary file is created with mode `0600` and receives the final bits only after the contents are written, and the existing owner and group are kept when the process may set them (root, or a group the user belongs to). A new file gets the process default. On Windows the file inherits the directory's access control list.
 - **Symbolic links.** If `path` is a link, the file it points to is replaced and the link is kept.
 - **Refused.** A directory, a broken symbolic link, or a path without a file name fails with `Refused`.
 - **Files another program holds (Windows).** A virus scanner, an indexer, or a reader that does not share the file for deletion makes the rename fail while it holds the old or the new file. Since 1.3.1 the rename is tried again for about 0.7 seconds, and removing the temporary file after a failure for about 0.3 seconds, so a call can block for about a second longer. A read-only target and a file the access control list does not let the process replace fail at once; other refusals look the same as a held file and are returned after the tries.
-- **Failure.** On any error the original file is untouched and the temporary file is removed. If it cannot be removed because another program keeps holding it, it is emptied where that program shares it for writing, and the `Io` error's message names the file and says whether it was emptied. The operating system's error is then the `source()` of the `io::Error`. If a secret may still be in it, delete the named file.
+- **Durability on Windows.** Windows keeps a rename in memory until the file system flushes it. Before 1.4 nothing asked for that, so a power loss shortly after a successful call could bring the old file back. Where a directory cannot be flushed, as on a network share, the new file is flushed a second time instead. How much a flush is worth in the end depends on the drive and on the server behind a share.
+- **Power loss during the call.** Normally either the old or the new file is there afterwards. Windows does not document that replacing a file on NTFS is all or nothing at that moment, so keep a second copy of anything you cannot afford to lose.
+- **When only the last flush fails.** The call returns an `Io` error, but the new file is already in place. `error.is_replaced()` is then `true`, and the message says so. Readers see the new contents; a power loss may undo that. Writing the file again is safe and tries the flush again.
+- **Which file was refused (Windows, since 1.4).** When the rename is refused, `error.refused_file()` is `Some(RefusedFile::Existing)` for the file to be replaced, `Some(RefusedFile::Temporary)` for the new one, or `None` when that could not be told. Windows gives the same error for both, so the two are looked at right after the last try. Always `None` on Unix.
+- **Failure.** On any other error the original file is untouched and the temporary file is removed. If it cannot be removed because another program keeps holding it, it is emptied where that program shares it for writing, and the `Io` error's message names the file and says whether it was emptied. The operating system's error is then the `source()` of the `io::Error`; `error.raw_os_error()` finds its code either way. If a secret may still be in it, delete the named file.
 
 It is the one operation in the crate whose purpose is to overwrite. Use it for configuration, state, and other files that must never be seen half-written.
 
@@ -470,7 +474,7 @@ All fallible functions return `path_lib::Result<T>`.
 | `Refused { path, reason }` | A guard blocked a dangerous operation, or an existing file or directory failed an owner or permission check | Nothing was changed; `reason` says what to fix |
 | `Io { op, path, source }` | The OS reported an error | Usually permissions or disk space |
 
-`error.reason()` returns the `Reason` for input errors. Caller input echoed in an error is truncated to 96 characters (`PREVIEW_CHARS`) and printed with escapes. `Error` is `#[non_exhaustive]`.
+`error.reason()` returns the `Reason` for input errors. Since 1.4, `error.raw_os_error()` returns the operating system's error code of an `Io` error, and `error.is_replaced()` and `error.refused_file()` explain a failed [`write_atomic`](#write_atomic). Caller input echoed in an error is truncated to 96 characters (`PREVIEW_CHARS`) and printed with escapes. `Error` is `#[non_exhaustive]`.
 
 ### Reasons
 

@@ -21,6 +21,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Maximum number of characters of caller input kept in an error.
 pub const PREVIEW_CHARS: usize = 96;
 
+/// The `op` of an [`Error::Io`] after which the new file is in place.
+pub(crate) const FLUSH_DIRECTORY: &str = "flush directory";
+#[cfg(windows)]
+pub(crate) const FLUSH_REPLACED: &str = "flush the new file";
+/// The `op` of an [`Error::Io`] for a replacement that one file refused.
+#[cfg(windows)]
+pub(crate) const REPLACE_EXISTING: &str = "replace the existing file";
+#[cfg(windows)]
+pub(crate) const REPLACE_TEMPORARY: &str = "move the temporary file to";
+
 /// Everything that can go wrong in `path-lib`.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -96,7 +106,8 @@ pub enum Error {
     /// the usual causes. The one failure this crate tries again, for up to
     /// about a second, is finishing a [`write_atomic`](crate::write_atomic)
     /// or [`copy`](crate::copy) on Windows while another program holds the
-    /// file.
+    /// file. For `write_atomic`, [`is_replaced`](Error::is_replaced) and
+    /// [`refused_file`](Error::refused_file) say more about what happened.
     Io {
         /// The step that failed, such as `"create directory"`.
         op: &'static str,
@@ -105,6 +116,19 @@ pub enum Error {
         /// The error reported by the operating system.
         source: io::Error,
     },
+}
+
+/// Which file kept [`write_atomic`](crate::write_atomic) from replacing a
+/// file. See [`Error::refused_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RefusedFile {
+    /// The file that was to be replaced: another program holds it, it is
+    /// read-only, or its access control list does not allow it.
+    Existing,
+    /// The temporary file with the new contents: another program, usually
+    /// a virus scanner or an indexer, holds it.
+    Temporary,
 }
 
 /// The specific rule a name, sub-path, or pattern broke.
@@ -196,6 +220,85 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Whether [`write_atomic`](crate::write_atomic) or
+    /// [`write_atomic_private`](crate::write_atomic_private) failed only
+    /// after the new file was in place.
+    ///
+    /// `true` means that the last step, flushing the rename to disk, did not
+    /// work: every reader sees the new contents now, but a power loss may
+    /// bring the old file back, or no file if there was none. Writing the
+    /// file again is safe and tries the flush again. `false` for every other
+    /// error; after one of these two functions the original file is then
+    /// unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # let dir = std::env::temp_dir().join("path-lib-doc-is-replaced");
+    /// # let file = dir.join("app.conf");
+    /// match path_lib::write_atomic(&file, "port = 7000\n") {
+    ///     Ok(()) => {}
+    ///     Err(e) if e.is_replaced() => eprintln!("saved, but maybe not for good: {e}"),
+    ///     Err(e) => return Err(e),
+    /// }
+    /// # path_lib::remove(&dir)?;
+    /// # Ok::<(), path_lib::Error>(())
+    /// ```
+    #[must_use]
+    pub fn is_replaced(&self) -> bool {
+        match self {
+            Self::Io { op, .. } => {
+                #[cfg(windows)]
+                if *op == FLUSH_REPLACED {
+                    return true;
+                }
+                *op == FLUSH_DIRECTORY
+            }
+            _ => false,
+        }
+    }
+
+    /// Which file was refused when [`write_atomic`](crate::write_atomic) or
+    /// [`write_atomic_private`](crate::write_atomic_private) could not
+    /// replace a file on Windows.
+    ///
+    /// Windows reports the same error for both, so each is looked at right
+    /// after the last try. `None` when neither was found to be the cause,
+    /// for example because the other program let go in that moment, for
+    /// every other error, and always on Unix, where the directory decides
+    /// whether a file may be replaced.
+    #[must_use]
+    pub fn refused_file(&self) -> Option<RefusedFile> {
+        match self {
+            #[cfg(windows)]
+            Self::Io { op, .. } if *op == REPLACE_EXISTING => Some(RefusedFile::Existing),
+            #[cfg(windows)]
+            Self::Io { op, .. } if *op == REPLACE_TEMPORARY => Some(RefusedFile::Temporary),
+            _ => None,
+        }
+    }
+
+    /// The operating system's error code of an [`Io`](Error::Io) error, if
+    /// it has one.
+    ///
+    /// Also finds it where the [`io::Error`] carries a note about a
+    /// temporary file that stayed, and its own
+    /// [`raw_os_error`](io::Error::raw_os_error) is `None`.
+    #[must_use]
+    pub fn raw_os_error(&self) -> Option<i32> {
+        let mut next = std::error::Error::source(self);
+        while let Some(e) = next {
+            let code = e
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error);
+            if code.is_some() {
+                return code;
+            }
+            next = e.source();
+        }
+        None
+    }
 }
 
 impl fmt::Display for Error {
@@ -214,7 +317,11 @@ impl fmt::Display for Error {
                 write!(f, "refused to act on {}: {reason}", path.display())
             }
             Self::Io { op, path, source } => {
-                write!(f, "cannot {op} {}: {source}", path.display())
+                write!(f, "cannot {op} {}: {source}", path.display())?;
+                if self.is_replaced() {
+                    f.write_str("; the new file is in place, but a power loss may undo that")?;
+                }
+                Ok(())
             }
         }
     }

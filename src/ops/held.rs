@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use super::remove::delete;
 use crate::error::Error;
+#[cfg(windows)]
+use crate::error::{REPLACE_EXISTING, REPLACE_TEMPORARY};
 
 /// Waits between tries of the rename, in milliseconds: 715 ms in all.
 /// Together with [`REMOVE_WAITS`] a call waits about a second at most.
@@ -49,6 +51,54 @@ pub(super) fn finish(
     step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     patiently(&RENAME_WAITS, step, |e| rename_may_pass(e, staging, to))
+}
+
+/// The step to name in the error for a rename of `staging` over `to` that
+/// failed with `e`: it says which of the two files was refused, where that
+/// can be told. Asked before the staging file is removed.
+#[cfg(unix)]
+pub(super) fn replace_op(_e: &io::Error, _staging: &Path, _to: &Path) -> &'static str {
+    "replace"
+}
+
+/// Windows answers the same for both files, so each is opened for deletion,
+/// which is what the rename needs of them. The staging file comes first, as
+/// in the rename itself. A holder that let go since the last try leaves
+/// nothing to find.
+#[cfg(windows)]
+pub(super) fn replace_op(e: &io::Error, staging: &Path, to: &Path) -> &'static str {
+    let refused = |path| open_to_delete(path).is_err_and(|e| is_held(&e));
+    if !is_held(e) {
+        "replace"
+    } else if refused(staging) {
+        REPLACE_TEMPORARY
+    } else if is_fixed(to) || refused(to) {
+        REPLACE_EXISTING
+    } else {
+        "replace"
+    }
+}
+
+/// Opens the file just put at `path` so that it can be flushed, waiting for
+/// a program that holds it as [`finish`] does.
+#[cfg(windows)]
+pub(super) fn open_to_flush(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut file = None;
+    patiently(
+        &RENAME_WAITS,
+        || {
+            file = Some(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)?,
+            );
+            Ok(())
+        },
+        is_held,
+    )?;
+    file.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 /// Removes the staging file or directory after `err` and returns the
@@ -194,10 +244,14 @@ fn rename_may_pass(e: &io::Error, staging: &Path, to: &Path) -> bool {
     if e.raw_os_error() != Some(ERROR_ACCESS_DENIED) {
         return is_held(e);
     }
-    let target_refuses = fs::symlink_metadata(to)
-        .is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly())
-        || refuses_delete(to);
-    !target_refuses && !refuses_delete(staging)
+    !is_fixed(to) && !refuses_delete(to) && !refuses_delete(staging)
+}
+
+/// Whether no rename can replace what is at `to`: a directory or a
+/// read-only file.
+#[cfg(windows)]
+fn is_fixed(to: &Path) -> bool {
+    fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir() || meta.permissions().readonly())
 }
 
 #[cfg(windows)]
@@ -215,15 +269,23 @@ fn removal_may_pass(e: &io::Error, staging: &Path) -> bool {
 /// for no access at all fails for both, which tells them apart.
 #[cfg(windows)]
 fn refuses_delete(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
+    open_for(path, 0).is_ok()
+        && open_to_delete(path).is_err_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED))
+}
+
+#[cfg(windows)]
+fn open_to_delete(path: &Path) -> io::Result<fs::File> {
     const DELETE: u32 = 0x0001_0000;
-    let open = |access| {
-        fs::OpenOptions::new()
-            .access_mode(access)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-    };
-    open(0).is_ok() && open(DELETE).is_err_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED))
+    open_for(path, DELETE)
+}
+
+#[cfg(windows)]
+fn open_for(path: &Path, access: u32) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 /// Opens a link itself, never what it points to.
@@ -321,10 +383,11 @@ mod windows_tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::ops::os_rename;
+    use crate::error::RefusedFile;
     use crate::ops::test_support::*;
     use crate::ops::transfer::copy_staged;
     use crate::ops::write::write_atomic_with;
+    use crate::ops::{os_rename, os_sync};
 
     const READ: u32 = 1;
     const READ_WRITE: u32 = 3;
@@ -347,21 +410,6 @@ mod windows_tests {
             .collect()
     }
 
-    /// The operating system's error code, wherever it is in the chain.
-    fn os_code(err: &Error) -> Option<i32> {
-        let mut next = std::error::Error::source(err);
-        while let Some(e) = next {
-            if let Some(code) = e
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::raw_os_error)
-            {
-                return Some(code);
-            }
-            next = e.source();
-        }
-        None
-    }
-
     #[test]
     fn test_write_atomic_waits_for_a_held_old_file() {
         for private in [false, true] {
@@ -378,7 +426,7 @@ mod windows_tests {
                     }
                     os_rename(from, to)
                 };
-                let r = write_atomic_with(&file, b"new", &rename, private);
+                let r = write_atomic_with(&file, b"new", &rename, &os_sync, private);
                 assert!(r.is_ok(), "share {share}: {r:?}");
                 assert_eq!(tries.get(), 4, "share {share}");
                 assert_eq!(fs::read(&file).ok(), Some(b"new".to_vec()));
@@ -406,7 +454,7 @@ mod windows_tests {
                     }
                     os_rename(from, to)
                 };
-                let r = write_atomic_with(&file, b"new", &rename, private);
+                let r = write_atomic_with(&file, b"new", &rename, &os_sync, private);
                 assert!(r.is_ok(), "share {share}: {r:?}");
                 assert_eq!(tries.get(), 4, "share {share}");
                 assert_eq!(fs::read(&file).ok(), Some(b"new".to_vec()));
@@ -427,15 +475,21 @@ mod windows_tests {
             tries.set(tries.get() + 1);
             os_rename(from, to)
         };
-        let r = write_atomic_with(&file, b"new", &rename, true);
+        let r = write_atomic_with(&file, b"new", &rename, &os_sync, true);
         assert_eq!(tries.get(), RENAME_WAITS.len() + 1);
         // Nothing stayed behind, so the error is the system's own. Its code
         // depends on the rename the standard library uses.
         assert!(
-            matches!(&r, Err(Error::Io { op: "replace", source, .. })
-                if matches!(source.raw_os_error(), Some(5 | 32))),
+            matches!(&r, Err(Error::Io { path, source, .. })
+                if *path == file && matches!(source.raw_os_error(), Some(5 | 32))),
             "{r:?}"
         );
+        let err = r.err();
+        assert_eq!(
+            err.as_ref().and_then(Error::refused_file),
+            Some(RefusedFile::Existing)
+        );
+        assert!(err.is_some_and(|e| !e.is_replaced()));
         assert_eq!(partials(&dir), Vec::<PathBuf>::new());
         drop(holder);
         assert_eq!(fs::read(&file).ok(), Some(b"old".to_vec()));
@@ -455,7 +509,7 @@ mod windows_tests {
                 }
                 os_rename(from, to)
             };
-            let r = write_atomic_with(&file, b"secret", &rename, true);
+            let r = write_atomic_with(&file, b"secret", &rename, &os_sync, true);
             drop(holder.take());
             let left = partials(&dir);
             let [left] = left.as_slice() else {
@@ -468,10 +522,44 @@ mod windows_tests {
             assert!(shown.contains(&left.display().to_string()), "{shown}");
             assert_eq!(shown.contains("emptied"), emptied, "{shown}");
             assert_eq!(fs::read(left).is_ok_and(|b| b.is_empty()), emptied);
-            assert_eq!(os_code(&err), Some(32), "{err:?}");
+            assert_eq!(err.raw_os_error(), Some(32), "{err:?}");
+            assert_eq!(err.refused_file(), Some(RefusedFile::Temporary));
             assert_eq!(fs::read(&file).ok(), Some(b"old".to_vec()));
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_a_refusal_with_no_holder_left_names_neither_file() {
+        let dir = scratch("held-unknown");
+        let file = dir.join("list");
+        fs::write(&file, b"old").unwrap_or_default();
+        for code in [5, 32, 112] {
+            let rename = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(code));
+            let r = write_atomic_with(&file, b"new", &rename, &os_sync, false);
+            let Err(err) = r else {
+                panic!("{code}: written");
+            };
+            assert_eq!(err.refused_file(), None, "{err:?}");
+            assert_eq!(err.raw_os_error(), Some(code));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_to_flush_waits_for_a_held_file() {
+        let dir = scratch("held-flush");
+        let file = dir.join("list");
+        fs::write(&file, b"new").unwrap_or_default();
+        let holder = hold(&file, READ);
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(holder);
+        });
+        let opened = open_to_flush(&file).and_then(|f| f.sync_all());
+        assert!(opened.is_ok(), "{opened:?}");
+        assert!(letting_go.join().is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -503,8 +591,12 @@ mod windows_tests {
             tries.set(tries.get() + 1);
             os_rename(from, to)
         };
-        let r = write_atomic_with(file, b"new", &rename, false);
-        assert!(matches!(r, Err(Error::Io { op: "replace", .. })), "{r:?}");
+        let r = write_atomic_with(file, b"new", &rename, &os_sync, false);
+        assert!(matches!(&r, Err(Error::Io { path, .. }) if path == file));
+        assert_eq!(
+            r.err().and_then(|e| e.refused_file()),
+            Some(RefusedFile::Existing)
+        );
         assert_eq!(fs::read(file).ok(), Some(b"old".to_vec()));
         tries.get()
     }

@@ -65,6 +65,15 @@ pub(crate) fn os_rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// A flush step, injectable so tests can count the flushes and make one
+/// fail. It gets the open file or directory.
+pub(crate) type SyncFn<'a> = &'a dyn Fn(&fs::File) -> io::Result<()>;
+
+/// The real flush: contents and metadata, down to the device.
+pub(crate) fn os_sync(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
 /// A hidden, unique sibling of `to` used while a copy is in progress.
 pub(crate) fn staging_path(to: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);

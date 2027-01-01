@@ -56,6 +56,22 @@ fn hold(file: &Path, share: u32, millis: u32) -> Child {
 }
 
 #[test]
+fn test_a_held_target_is_named_as_the_cause() {
+    let sb = Sandbox::new("held-named");
+    let file = sb.join("list");
+    path_lib::write_atomic(&file, "old").unwrap();
+    let mut child = hold(&file, 1, 4000);
+    let err = path_lib::write_atomic(&file, "new").unwrap_err();
+    assert_eq!(err.refused_file(), Some(path_lib::RefusedFile::Existing));
+    assert!(matches!(err.raw_os_error(), Some(5 | 32)), "{err:?}");
+    assert!(!err.is_replaced());
+    child.kill().unwrap();
+    let _status = child.wait().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+    assert_eq!(sb.names(""), ["list"]);
+}
+
+#[test]
 fn test_write_atomic_outlasts_another_process() {
     let sb = Sandbox::new("held-process");
     let file = sb.join("list");

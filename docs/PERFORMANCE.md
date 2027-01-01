@@ -62,7 +62,7 @@ Construction validates the name and builds eight `PathBuf`s from the cached base
 
 ### Atomic writes
 
-`write_atomic` is not benchmarked. Its cost is dominated by flushing to disk: `sync_all` on the new file and, on Unix, on its parent directory. That time depends on the storage device and filesystem, not on the crate, so a number measured on one machine would say nothing about another.
+`write_atomic` is not benchmarked. Its cost is dominated by flushing to disk: `sync_all` on the new file and on its parent directory (on Windows since 1.4). That time depends on the storage device and filesystem, not on the crate, so a number measured on one machine would say nothing about another.
 
 ## Running the Benchmarks
 
