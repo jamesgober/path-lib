@@ -11,6 +11,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2027-01-01
+
+### Fixed
+
+- **`write_atomic` and `write_atomic_private` flush the rename on
+  Windows.** The new file was flushed before the rename, but the rename
+  itself stayed in memory until Windows got to it, so a power loss shortly
+  after a successful call could bring the old file back. The directory is
+  now flushed after the rename, as on Unix. Where Windows cannot flush a
+  directory, such as on a network share, the new file is flushed again
+  instead.
+- On every platform, a path that is a bare file name now has its
+  directory, the current one, flushed too. That step was skipped.
+
+### Added
+
+- `Error::is_replaced`: `true` when only the flush after the rename
+  failed. The new file is then in place, but a power loss may undo that.
+  The message says so as well.
+- `Error::refused_file` and `RefusedFile`: whether Windows refused the
+  existing file or the temporary one when a file could not be replaced.
+- `Error::raw_os_error`: the operating system's error code, also where a
+  note about a temporary file that stayed is wrapped around it.
+
+### Changed
+
+- `write_atomic` and `write_atomic_private` take longer on Windows, by one
+  more flush of the disk, and can fail in that last step.
+- The `op` text of the `Error::Io` for a refused replacement on Windows
+  was always `"replace"`. It is now `"replace the existing file"` or
+  `"move the temporary file to"` where the refused file is known. The
+  `path` and `source` are the same as before.
+
+---
+
 ## [1.3.1] - 2026-12-31
 
 ### Fixed
@@ -289,7 +324,8 @@ Initial release.
 - Unit, integration, and property tests; criterion benchmarks; CI for
   Linux, macOS, and Windows on stable and MSRV 1.85.
 
-[Unreleased]: https://github.com/jamesgober/path-lib/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/jamesgober/path-lib/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/jamesgober/path-lib/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/jamesgober/path-lib/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/jamesgober/path-lib/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/path-lib/compare/v1.1.1...v1.2.0
