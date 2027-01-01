@@ -180,7 +180,7 @@ mod platform;
 mod rules;
 
 pub use app::{App, PORTABLE_MARKER};
-pub use error::{Error, PREVIEW_CHARS, Reason, Result};
+pub use error::{Error, PREVIEW_CHARS, Reason, RefusedFile, Result};
 pub use join::{clean, join, sanitize};
 pub use kind::{Kind, Scope};
 #[cfg(windows)]

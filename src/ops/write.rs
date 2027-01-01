@@ -5,8 +5,10 @@ use std::io;
 use std::path::Path;
 
 use super::basic::{NewDir, create_tree};
-use super::{RenameFn, create_dir, held, os_rename, staging_path};
-use crate::error::{Error, Result};
+use super::{RenameFn, SyncFn, create_dir, held, os_rename, os_sync, staging_path};
+#[cfg(windows)]
+use crate::error::FLUSH_REPLACED;
+use crate::error::{Error, FLUSH_DIRECTORY, Result};
 
 /// Replaces the contents of a file atomically, creating it (and missing
 /// parents) if needed.
@@ -29,9 +31,13 @@ use crate::error::{Error, Result};
 ///   [`write_atomic_private`].
 /// - **Symbolic links.** If `path` is a link, the file it points to is
 ///   replaced and the link is kept, so managed dotfiles keep working.
-/// - **Durability.** On Unix the parent directory is also flushed, so the
-///   rename itself survives a power loss. Windows journals the rename as
-///   part of the filesystem metadata.
+/// - **Durability.** After the rename the parent directory is flushed too,
+///   so that the new file, not the old one, is there after a power loss.
+///   Windows does this since 1.4. Where Windows cannot flush a directory,
+///   such as on a network share, the new file is flushed again instead.
+///   If that last flush fails, the call returns an error although the new
+///   file is in place: [`Error::is_replaced`] is then `true`. Parent
+///   directories the call had to create are not flushed one by one.
 /// - **Files another program holds (Windows).** A virus scanner, an
 ///   indexer, or a reader that does not share the file for deletion can
 ///   hold the old or the new file for a moment, and the rename then
@@ -51,11 +57,15 @@ use crate::error::{Error, Result};
 ///   or has no file name.
 /// - [`Error::Io`] if writing, flushing, or renaming fails (including a
 ///   read-only target on Windows). The original file is left untouched
-///   and the temporary file is removed. If it cannot be removed, because
+///   and the temporary file is removed, except when only the flush after
+///   the rename failed: see [`Error::is_replaced`]. When Windows refused
+///   the rename, [`Error::refused_file`] says which of the two files was
+///   the cause. If the temporary file cannot be removed, because
 ///   another program keeps holding it, the message names it and says
 ///   whether it could at least be emptied; the operating system's error
 ///   is then the [`source`](std::error::Error::source) of the
-///   [`io::Error`] in `source`.
+///   [`io::Error`] in `source`; [`Error::raw_os_error`] finds its code
+///   either way.
 ///
 /// # Examples
 ///
@@ -69,7 +79,13 @@ use crate::error::{Error, Result};
 /// # Ok::<(), path_lib::Error>(())
 /// ```
 pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-    write_atomic_with(path.as_ref(), contents.as_ref(), &os_rename, false)
+    write_atomic_with(
+        path.as_ref(),
+        contents.as_ref(),
+        &os_rename,
+        &os_sync,
+        false,
+    )
 }
 
 /// Like [`write_atomic`], but the file is private to the current user,
@@ -108,13 +124,14 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
 /// # Ok::<(), path_lib::Error>(())
 /// ```
 pub fn write_atomic_private(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-    write_atomic_with(path.as_ref(), contents.as_ref(), &os_rename, true)
+    write_atomic_with(path.as_ref(), contents.as_ref(), &os_rename, &os_sync, true)
 }
 
 pub(super) fn write_atomic_with(
     path: &Path,
     contents: &[u8],
     rename: RenameFn<'_>,
+    sync: SyncFn<'_>,
     private: bool,
 ) -> Result<()> {
     let refuse = |reason| {
@@ -134,7 +151,7 @@ pub(super) fn write_atomic_with(
     // Follow a symbolic link to the file it names, so the link survives.
     let target = match &existing {
         Some(meta) if meta.file_type().is_symlink() => match fs::canonicalize(path) {
-            Ok(real) => return write_atomic_with(&real, contents, rename, private),
+            Ok(real) => return write_atomic_with(&real, contents, rename, sync, private),
             Err(_) => return refuse("it is a broken symbolic link"),
         },
         Some(meta) if meta.is_dir() => return refuse("it is a directory"),
@@ -148,13 +165,14 @@ pub(super) fn write_atomic_with(
         }
     }
     let staging = staging_path(target);
-    write_staged(&staging, contents, existing.as_ref(), private)
+    write_staged(&staging, contents, existing.as_ref(), sync, private)
         .and_then(|()| {
             held::finish(&staging, target, || rename(&staging, target))
-                .map_err(|e| Error::io("replace", target, e))
+                .map_err(|e| Error::io(held::replace_op(&e, &staging, target), target, e))
         })
         .map_err(|err| held::abandon(&staging, err))?;
-    sync_parent(target)
+    // From here on the new file is in place, whatever the flush says.
+    sync_rename(target, sync)
 }
 
 /// Writes and flushes the staging file, then gives it its final
@@ -164,6 +182,7 @@ pub(super) fn write_staged(
     staging: &Path,
     contents: &[u8],
     existing: Option<&fs::Metadata>,
+    sync: SyncFn<'_>,
     private: bool,
 ) -> Result<()> {
     use std::io::Write as _;
@@ -172,7 +191,7 @@ pub(super) fn write_staged(
     file.write_all(contents)
         .map_err(|e| Error::io("write", staging, e))?;
     finish_permissions(&file, staging, existing, private)?;
-    file.sync_all().map_err(|e| Error::io("flush", staging, e))
+    sync(&file).map_err(|e| Error::io("flush", staging, e))
 }
 
 /// Unix: created exclusively with mode `0600` when there is a mode to
@@ -273,23 +292,71 @@ fn finish_permissions(
     Ok(())
 }
 
-/// Flushes the directory entry for `path` so the rename is durable.
-#[cfg(unix)]
-pub(super) fn sync_parent(path: &Path) -> Result<()> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| Error::io("flush directory", parent, e))
+/// The directory that holds `path`: `.` for a bare file name.
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
-/// Windows journals renames as filesystem metadata, and the standard
-/// library cannot open a directory handle to flush it.
+/// Flushes the directory that holds `path`, so the rename that put the
+/// new file there is on disk.
+#[cfg(unix)]
+fn sync_rename(path: &Path, sync: SyncFn<'_>) -> Result<()> {
+    let parent = parent_of(path);
+    fs::File::open(parent)
+        .and_then(|dir| sync(&dir))
+        .map_err(|e| Error::io(FLUSH_DIRECTORY, parent, e))
+}
+
+/// Windows: a rename is a metadata change, and metadata stays in memory
+/// until it is flushed. The directory is flushed rather than the file,
+/// because a handle that can flush a file is open for writing, and while it
+/// is open every program that does not share the file for writing fails to
+/// open it. The directory needs no more rights than creating the temporary
+/// file did.
+///
+/// Where a directory cannot be flushed (network shares answer "incorrect
+/// function"), the file itself is.
 #[cfg(windows)]
-#[allow(clippy::unnecessary_wraps)] // Same signature as the Unix version.
-pub(super) fn sync_parent(_path: &Path) -> Result<()> {
-    Ok(())
+fn sync_rename(path: &Path, sync: SyncFn<'_>) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // Opens a directory.
+    let parent = parent_of(path);
+    let dir = fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent);
+    if let Ok(dir) = dir {
+        match sync(&dir) {
+            Err(e) if cannot_flush_directories(&e) => {}
+            done => return done.map_err(|e| Error::io(FLUSH_DIRECTORY, parent, e)),
+        }
+    }
+    held::open_to_flush(path)
+        .and_then(|file| sync(&file))
+        .map_err(|e| Error::io(FLUSH_REPLACED, path, e))
+}
+
+/// Whether `e` says that this file system does not flush directories, as
+/// opposed to a flush that was tried and failed. A failed flush must be
+/// reported: a later one can succeed although the data is lost.
+#[cfg(windows)]
+fn cannot_flush_directories(e: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    matches!(
+        e.raw_os_error(),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_ACCESS_DENIED
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+        )
+    )
 }
 
 #[cfg(test)]
@@ -302,11 +369,142 @@ mod tests {
         let dir = scratch("wa-fail");
         let file = dir.join("conf");
         fs::write(&file, b"old").unwrap_or_default();
-        let r = write_atomic_with(&file, b"new", &denied, false);
+        let r = write_atomic_with(&file, b"new", &denied, &os_sync, false);
         assert!(matches!(r, Err(Error::Io { op: "replace", .. })), "{r:?}");
         assert_eq!(fs::read(&file).ok(), Some(b"old".to_vec()));
         let count = fs::read_dir(&dir).map_or(0, Iterator::count);
         assert_eq!(count, 1, "staging removed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a call did to the disk, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        FlushFile,
+        Rename,
+        FlushDirectory,
+    }
+
+    /// Writes `new` to `file` and records the steps. The `fail`th flush
+    /// (from 0) is not done and returns that error code instead.
+    fn recorded(file: &Path, private: bool, fail: &[(usize, i32)]) -> (Result<()>, Vec<Step>) {
+        use std::cell::{Cell, RefCell};
+        let steps = RefCell::new(Vec::new());
+        let flushes = Cell::new(0);
+        let rename = |from: &Path, to: &Path| {
+            steps.borrow_mut().push(Step::Rename);
+            os_rename(from, to)
+        };
+        let sync = |open: &fs::File| {
+            steps.borrow_mut().push(if open.metadata()?.is_dir() {
+                Step::FlushDirectory
+            } else {
+                Step::FlushFile
+            });
+            let n = flushes.replace(flushes.get() + 1);
+            match fail.iter().find(|(at, _)| *at == n) {
+                Some((_, code)) => Err(io::Error::from_raw_os_error(*code)),
+                None => os_sync(open),
+            }
+        };
+        let r = write_atomic_with(file, b"new", &rename, &sync, private);
+        (r, steps.into_inner())
+    }
+
+    #[test]
+    fn test_write_atomic_flushes_the_rename() {
+        let dir = scratch("wa-steps");
+        let file = dir.join("conf");
+        for private in [false, true] {
+            // New, then replaced.
+            for _ in 0..2 {
+                let (r, steps) = recorded(&file, private, &[]);
+                assert!(r.is_ok(), "{r:?}");
+                assert_eq!(
+                    steps,
+                    [Step::FlushFile, Step::Rename, Step::FlushDirectory],
+                    "private {private}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_bare_file_name_flushes_the_current_directory() {
+        let flushed = std::cell::Cell::new(0);
+        let r = sync_rename(Path::new("bare"), &|open| {
+            assert!(open.metadata()?.is_dir());
+            flushed.set(flushed.get() + 1);
+            Ok(())
+        });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(flushed.get(), 1);
+    }
+
+    #[test]
+    fn test_a_failed_last_flush_says_that_the_new_file_is_in_place() {
+        // An I/O error: EIO, ERROR_IO_DEVICE.
+        let code = if cfg!(windows) { 1117 } else { 5 };
+        for private in [false, true] {
+            let dir = scratch("wa-late");
+            let file = dir.join("conf");
+            fs::write(&file, b"old").unwrap_or_default();
+            let (r, steps) = recorded(&file, private, &[(1, code)]);
+            // A flush that failed is not tried again, nor replaced by another.
+            assert_eq!(steps, [Step::FlushFile, Step::Rename, Step::FlushDirectory]);
+            let Err(err) = r else {
+                panic!("the failure was lost");
+            };
+            assert!(err.is_replaced(), "{err:?}");
+            assert_eq!(err.refused_file(), None);
+            assert_eq!(err.raw_os_error(), Some(code));
+            assert!(err.to_string().contains("in place"), "{err}");
+            assert!(matches!(&err, Error::Io { path, .. } if *path == dir));
+            assert_eq!(fs::read(&file).ok(), Some(b"new".to_vec()));
+            let count = fs::read_dir(&dir).map_or(0, Iterator::count);
+            assert_eq!(count, 1, "nothing else stays");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn test_a_failed_first_flush_keeps_the_old_file() {
+        let dir = scratch("wa-early");
+        let file = dir.join("conf");
+        fs::write(&file, b"old").unwrap_or_default();
+        let (r, steps) = recorded(&file, false, &[(0, 5)]);
+        assert_eq!(steps, [Step::FlushFile]);
+        assert!(r.is_err_and(|e| !e.is_replaced() && e.raw_os_error() == Some(5)));
+        assert_eq!(fs::read(&file).ok(), Some(b"old".to_vec()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A network share answers a directory flush with error 1.
+    #[cfg(windows)]
+    #[test]
+    fn test_the_file_is_flushed_where_a_directory_cannot_be() {
+        let all = [
+            Step::FlushFile,
+            Step::Rename,
+            Step::FlushDirectory,
+            Step::FlushFile,
+        ];
+        let dir = scratch("wa-no-dir-flush");
+        let file = dir.join("conf");
+        for code in [1, 5, 50, 87] {
+            let (r, steps) = recorded(&file, true, &[(1, code)]);
+            assert!(r.is_ok(), "{code}: {r:?}");
+            assert_eq!(steps, all, "{code}");
+        }
+        let (r, steps) = recorded(&file, true, &[(1, 1), (2, 1117)]);
+        assert_eq!(steps, all);
+        let Err(err) = r else {
+            panic!("the failure was lost");
+        };
+        assert!(err.is_replaced() && err.raw_os_error() == Some(1117));
+        assert!(matches!(&err, Error::Io { path, .. } if *path == file));
+        assert_eq!(fs::read(&file).ok(), Some(b"new".to_vec()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -339,19 +537,19 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let seen = Mutex::new(Vec::new());
         // The staging file is created 0600 and keeps the target's 0600.
-        write_atomic_with(&file, b"TOKEN=1", &staged_mode(&seen), false)
+        write_atomic_with(&file, b"TOKEN=1", &staged_mode(&seen), &os_sync, false)
             .unwrap_or_else(|e| panic!("{e}"));
         let mode = fs::metadata(&file).map(|m| m.permissions().mode() & 0o777);
         assert_eq!(mode.ok(), Some(0o600));
         // The private variant narrows a 0644 file to 0600.
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap_or_default();
-        write_atomic_with(&file, b"TOKEN=2", &staged_mode(&seen), true)
+        write_atomic_with(&file, b"TOKEN=2", &staged_mode(&seen), &os_sync, true)
             .unwrap_or_else(|e| panic!("{e}"));
         let mode = fs::metadata(&file).map(|m| m.permissions().mode() & 0o777);
         assert_eq!(mode.ok(), Some(0o600));
         // A new private file is 0600 from the start.
         let fresh = dir.join("new.env");
-        write_atomic_with(&fresh, b"TOKEN=3", &staged_mode(&seen), true)
+        write_atomic_with(&fresh, b"TOKEN=3", &staged_mode(&seen), &os_sync, true)
             .unwrap_or_else(|e| panic!("{e}"));
         let mode = fs::metadata(&fresh).map(|m| m.permissions().mode() & 0o777);
         assert_eq!(mode.ok(), Some(0o600));

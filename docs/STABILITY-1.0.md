@@ -99,6 +99,9 @@ The items re-exported from the crate root are the complete public API. Their sig
 |---|---|---|
 | `Error` | enum | `#[non_exhaustive]`; `InvalidName`, `InvalidPath`, `Unresolved`, `AlreadyExists`, `NotFound`, `Refused`, `Io` |
 | `Error::reason` | fn | `Some` for input errors only |
+| `Error::is_replaced` | fn | since 1.4 |
+| `Error::refused_file`, `RefusedFile` | fn, enum | since 1.4; `#[non_exhaustive]` |
+| `Error::raw_os_error` | fn | since 1.4 |
 | `Reason` | enum | `#[non_exhaustive]`; 16 variants as of 1.0.0 |
 | `Result<T>` | type | `std::result::Result<T, Error>` |
 | `PREVIEW_CHARS` | const | `96` |
@@ -126,7 +129,7 @@ Moving a default directory changes where existing installations look for their f
 - **No link following.** `remove` deletes a link, never its target. `find` reports links but does not descend into them. `copy` refuses trees that contain links or special files.
 - **Protected paths.** `remove` and `move_to` refuse filesystem roots, paths with fewer than two named components, the home directory and its ancestors, the user's standard folders, and the OS temp directory, checked on both the lexical and the symlink-resolved form. Paths protected in 1.0.0 stay protected in every 1.x release.
 - **Whole copies.** `copy` builds the destination under a temporary sibling and renames it into place only when complete; a failed copy leaves no destination behind.
-- **Atomic writes.** `write_atomic` leaves either the old file or the complete new one at `path`, never a partial write. It flushes the new file before the rename and, on Unix, the parent directory after it. It keeps an existing file's Unix permission bits and writes through a symbolic link without replacing the link. On failure the original is untouched and the temporary file is removed; one that another program keeps from being removed is named in the error.
+- **Atomic writes.** `write_atomic` leaves either the old file or the complete new one at `path`, never a partial write. It flushes the new file before the rename and the parent directory after it (on Windows since 1.4; where Windows cannot flush a directory, the new file again). It keeps an existing file's Unix permission bits and writes through a symbolic link without replacing the link. On failure the original is untouched and the temporary file is removed, unless only the last flush failed: the new file is then in place and `Error::is_replaced` is `true`. A temporary file that another program keeps from being removed is named in the error.
 - **Bounded walks.** `find` and `copy` refuse trees deeper than `MAX_WALK_DEPTH` and never recurse on the call stack.
 - **Bounded error text.** Caller input echoed in an error is truncated to `PREVIEW_CHARS` characters and printed with escapes.
 
@@ -156,7 +159,7 @@ Raising the MSRV or adding a runtime dependency is a major-version change. The c
 
 - **Error message text.** The `Display` output of `Error` and `Reason` may be reworded. The variant and its fields are the stable part; match on those, not on strings.
 - **The `reason` text of `Error::Refused`.** It is a human-readable explanation, not an identifier.
-- **The `op` text of `Error::Io`,** except `"remove moved source"` from `move_to`, which callers use to recognise a completed copy whose source was not fully deleted.
+- **The `op` text of `Error::Io`,** except `"remove moved source"` from `move_to`, which callers use to recognise a completed copy whose source was not fully deleted. For a failed `write_atomic`, use `Error::is_replaced` and `Error::refused_file`.
 - **Temporary file names** used by `copy` and `write_atomic`. They are hidden siblings of the destination; their exact form may change.
 - **Performance.** The numbers in [PERFORMANCE.md](./PERFORMANCE.md) are measurements, not guarantees, and may change in any release.
 - **Internal structure:** module layout, private types, and the Windows FFI declarations.
