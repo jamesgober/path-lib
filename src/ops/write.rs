@@ -15,9 +15,8 @@ use crate::error::{Error, FLUSH_DIRECTORY, Result};
 ///
 /// The new contents are written to a hidden temporary sibling, flushed to
 /// disk, and renamed over `path`, so readers see either the old file or
-/// the complete new one, never a partial write, even if the process or
-/// machine fails midway. Use it for configuration, state, and `.env`
-/// files.
+/// the complete new one, never a partial write, even if the program dies
+/// midway. Use it for configuration, state, and `.env` files.
 ///
 /// - **Permissions.** On Unix, an existing file's permission bits are
 ///   copied to the new file, so a `0600` secrets file stays `0600`. The
@@ -38,6 +37,10 @@ use crate::error::{Error, FLUSH_DIRECTORY, Result};
 ///   If that last flush fails, the call returns an error although the new
 ///   file is in place: [`Error::is_replaced`] is then `true`. Parent
 ///   directories the call had to create are not flushed one by one.
+/// - **Power loss during the call.** Normally either the old or the new
+///   file is there afterwards. Windows does not document that replacing a
+///   file on NTFS is all or nothing at that moment, so keep a second copy
+///   of anything you cannot afford to lose.
 /// - **Files another program holds (Windows).** A virus scanner, an
 ///   indexer, or a reader that does not share the file for deletion can
 ///   hold the old or the new file for a moment, and the rename then
